@@ -1,15 +1,17 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { DataSource } from 'typeorm';
+import { ProcessPaymentDto } from './dto/process-payment.dto';
 import { ProcessedEventEntity } from './entities/process-event.entity';
-import { PaymentStatusEnum } from './enums/payment-status.enum';
 import { PaymentEntity } from './entities/payment.entity';
+import { PaymentStatusEnum } from './enums/payment-status.enum';
 import { OutboxEventEntity } from './entities/outbox-event.entity';
 import { OutboxStatusEnum } from './enums/outbox-status.enum';
-import { ProcessPaymentDto } from './dto/process-payment.dto';
 
 @Injectable()
 export class PaymentService {
   private readonly logger = new Logger(PaymentService.name);
+
+  private static readonly BOOKING_CREATED_EVENT = 'booking.create';
 
   constructor(private readonly datasource: DataSource) {}
 
@@ -17,42 +19,78 @@ export class PaymentService {
     const { eventId, bookingId, userId, totalPrice, currency, idempotencyKey } =
       payload;
 
+    const eventType = PaymentService.BOOKING_CREATED_EVENT;
+    const amount = totalPrice.toFixed(2);
+
     const queryRunner = this.datasource.createQueryRunner();
-    await queryRunner.connect();
 
     try {
-      await queryRunner.startTransaction();
+      await queryRunner.connect();
+
+      await queryRunner.startTransaction('READ COMMITTED');
 
       const result = await queryRunner.manager
         .createQueryBuilder()
         .insert()
         .into(ProcessedEventEntity)
         .values({
+          bookingId,
           eventId,
-          eventType: 'booking.creat',
+          eventType,
         })
         .orIgnore()
-        .returning('event_id')
+        .returning('booking_id')
         .execute();
 
-      if (Array.isArray(result.raw)) {
-        const numberResult = result.raw.length;
-        if (numberResult === 0) {
-          this.logger.warn(`Duplicate event ignored: ${eventId}`);
-          await queryRunner.commitTransaction();
-          return;
+      if (!Array.isArray(result.raw)) {
+        throw new Error(
+          `Unexpected processed-event insert result for booking ${bookingId}`,
+        );
+      }
+
+      const isNewOperation = result.raw.length > 0;
+
+      if (!isNewOperation) {
+        const processedEvent = await queryRunner.manager.findOne(
+          ProcessedEventEntity,
+          {
+            where: {
+              bookingId,
+              eventType,
+            },
+          },
+        );
+
+        if (!processedEvent) {
+          throw new Error(
+            `Processed event record missing for booking ${bookingId}`,
+          );
+        }
+
+        if (processedEvent.eventId !== eventId) {
+          throw new Error(
+            `Conflicting business event for booking ${bookingId}`,
+          );
         }
       }
 
       const existingPayment = await queryRunner.manager.findOne(PaymentEntity, {
-        where: { bookingId },
+        where: {
+          bookingId,
+        },
       });
 
       if (existingPayment) {
+        if (isNewOperation) {
+          throw new Error(
+            `Payment exists without a processed event marker for booking ${bookingId}`,
+          );
+        }
+
         if (
           existingPayment.userId !== userId ||
           existingPayment.idempotencyKey !== idempotencyKey ||
-          existingPayment.amount !== totalPrice.toFixed(2) ||
+          existingPayment.amount !== amount ||
           existingPayment.currency.trim() !== currency
         ) {
           throw new Error(
@@ -60,13 +98,23 @@ export class PaymentService {
           );
         }
 
-        this.logger.warn(`Payment already exists for booking: ${bookingId}`);
-
         await queryRunner.commitTransaction();
+
+        this.logger.warn(
+          `Duplicate payment request ignored for booking: ${bookingId}`,
+        );
+
         return;
       }
 
+      if (!isNewOperation) {
+        throw new Error(
+          `Processed event exists without a payment for booking ${bookingId}`,
+        );
+      }
+
       const isSuccess = totalPrice > 0;
+
       const status = isSuccess
         ? PaymentStatusEnum.SUCCESS
         : PaymentStatusEnum.FAILED;
@@ -74,7 +122,7 @@ export class PaymentService {
       const payment = queryRunner.manager.create(PaymentEntity, {
         bookingId,
         userId,
-        amount: totalPrice.toFixed(2),
+        amount,
         currency,
         status,
         idempotencyKey,
@@ -112,7 +160,7 @@ export class PaymentService {
       }
 
       this.logger.error(
-        `Payment processing fail for booking: ${bookingId}`,
+        `Payment processing failed for booking: ${bookingId}`,
         error instanceof Error ? error.stack : String(error),
       );
 

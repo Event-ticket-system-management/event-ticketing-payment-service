@@ -1,4 +1,4 @@
-import { Test } from '@nestjs/testing';
+import { Test, TestingModule } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
 import { PaymentService } from '../../src/modules/payment/payment.service';
 import { ProcessPaymentDto } from '../../src/modules/payment/dto/process-payment.dto';
@@ -17,208 +17,576 @@ const payload: ProcessPaymentDto = {
   idempotencyKey: 'idempotency-001',
 };
 
+const paymentId = 'c7b5d074-b5c5-48e0-82ee-4028ed1a4b99';
+
+const eventType = 'booking.create';
+
+const existingProcessedEvent = {
+  bookingId: payload.bookingId,
+  eventId: payload.eventId,
+  eventType,
+};
+
+const existingPayment = {
+  id: paymentId,
+  bookingId: payload.bookingId,
+  userId: payload.userId,
+  idempotencyKey: payload.idempotencyKey,
+  amount: '200.25',
+  currency: 'USD',
+  status: PaymentStatusEnum.SUCCESS,
+};
+
+type MockEntity = Record<string, unknown>;
+
+type MockFindOneResult =
+  typeof existingProcessedEvent | typeof existingPayment | null;
+
+type MockFindOneOptions = {
+  where: Record<string, string>;
+};
+
+type MockInsertResult = {
+  raw: unknown;
+};
+
 describe('PaymentService (unit)', () => {
   let service: PaymentService;
-  const execute = jest.fn();
-  const findOne = jest.fn();
-  const create = jest.fn((_entity: unknown, values: unknown) => values);
-  const save = jest.fn(<T extends object>(entity: T): T & { id: string } => ({
-    id: 'c7b5d074-b5c5-48e0-82ee-4028ed1a4b99',
-    ...entity,
-  }));
-  const returning = jest.fn();
-  const orIgnore = jest.fn();
-  const values = jest.fn();
-  const into = jest.fn();
-  const insert = jest.fn();
-  const createQueryBuilder = jest.fn();
+  let module: TestingModule;
+
+  const execute = jest.fn<Promise<MockInsertResult>, []>();
+
+  const findOne = jest.fn<
+    Promise<MockFindOneResult>,
+    [unknown, MockFindOneOptions]
+  >();
+
+  const create = jest.fn<MockEntity, [unknown, MockEntity]>();
+
+  const save = jest.fn<Promise<MockEntity>, [MockEntity]>();
+
+  const returning = jest.fn<{ execute: typeof execute }, [string]>();
+
+  const orIgnore = jest.fn<{ returning: typeof returning }, []>();
+
+  const values = jest.fn<{ orIgnore: typeof orIgnore }, [MockEntity]>();
+
+  const into = jest.fn<{ values: typeof values }, [unknown]>();
+
+  const insert = jest.fn<{ into: typeof into }, []>();
+
+  const createQueryBuilder = jest.fn<{ insert: typeof insert }, []>();
+
   const runner = {
-    connect: jest.fn(),
-    startTransaction: jest.fn(),
-    commitTransaction: jest.fn(),
-    rollbackTransaction: jest.fn(),
-    release: jest.fn(),
-    isTransactionActive: true,
-    manager: { createQueryBuilder, findOne, create, save },
+    connect: jest.fn<Promise<void>, []>(),
+
+    startTransaction: jest.fn<Promise<void>, [string?]>(),
+
+    commitTransaction: jest.fn<Promise<void>, []>(),
+
+    rollbackTransaction: jest.fn<Promise<void>, []>(),
+
+    release: jest.fn<Promise<void>, []>(),
+
+    isTransactionActive: false,
+
+    manager: {
+      createQueryBuilder,
+      findOne,
+      create,
+      save,
+    },
   };
-  const source = { createQueryRunner: jest.fn(() => runner) };
+
+  const source = {
+    createQueryRunner: jest.fn<typeof runner, []>(),
+  };
 
   beforeEach(async () => {
     jest.resetAllMocks();
-    runner.isTransactionActive = true;
+
+    runner.isTransactionActive = false;
+
     runner.connect.mockResolvedValue(undefined);
-    runner.startTransaction.mockResolvedValue(undefined);
-    runner.commitTransaction.mockResolvedValue(undefined);
-    runner.rollbackTransaction.mockResolvedValue(undefined);
+
+    runner.startTransaction.mockImplementation(() => {
+      runner.isTransactionActive = true;
+
+      return Promise.resolve();
+    });
+
+    runner.commitTransaction.mockImplementation(() => {
+      runner.isTransactionActive = false;
+
+      return Promise.resolve();
+    });
+
+    runner.rollbackTransaction.mockImplementation(() => {
+      runner.isTransactionActive = false;
+
+      return Promise.resolve();
+    });
+
     runner.release.mockResolvedValue(undefined);
-    execute.mockResolvedValue({ raw: [{ event_id: payload.eventId }] });
-    returning.mockReturnValue({ execute });
-    orIgnore.mockReturnValue({ returning });
-    values.mockReturnValue({ orIgnore });
-    into.mockReturnValue({ values });
-    insert.mockReturnValue({ into });
-    createQueryBuilder.mockReturnValue({ insert });
+
+    execute.mockResolvedValue({
+      raw: [
+        {
+          booking_id: payload.bookingId,
+        },
+      ],
+    });
+
+    returning.mockReturnValue({
+      execute,
+    });
+
+    orIgnore.mockReturnValue({
+      returning,
+    });
+
+    values.mockReturnValue({
+      orIgnore,
+    });
+
+    into.mockReturnValue({
+      values,
+    });
+
+    insert.mockReturnValue({
+      into,
+    });
+
+    createQueryBuilder.mockReturnValue({
+      insert,
+    });
+
     findOne.mockResolvedValue(null);
-    create.mockImplementation((_entity: unknown, data: unknown) => data);
-    save.mockImplementation(
-      (entity: Record<string, unknown>): Record<string, unknown> => ({
-        id: 'c7b5d074-b5c5-48e0-82ee-4028ed1a4b99',
+
+    create.mockImplementation((_entity, data) => data);
+
+    save.mockImplementation((entity) =>
+      Promise.resolve({
+        id: paymentId,
         ...entity,
       }),
     );
+
     source.createQueryRunner.mockReturnValue(runner);
-    const module = await Test.createTestingModule({
-      providers: [PaymentService, { provide: DataSource, useValue: source }],
+
+    module = await Test.createTestingModule({
+      providers: [
+        PaymentService,
+        {
+          provide: DataSource,
+          useValue: source,
+        },
+      ],
     }).compile();
+
     service = module.get(PaymentService);
   });
 
+  afterEach(async () => {
+    if (module) {
+      await module.close();
+    }
+  });
+
+  const mockDuplicateOperation = (
+    marker: typeof existingProcessedEvent | null = existingProcessedEvent,
+
+    payment: typeof existingPayment | null = existingPayment,
+  ): void => {
+    execute.mockResolvedValueOnce({
+      raw: [],
+    });
+
+    findOne.mockResolvedValueOnce(marker).mockResolvedValueOnce(payment);
+  };
+
+  const expectCommittedTransaction = (): void => {
+    expect(runner.commitTransaction).toHaveBeenCalledTimes(1);
+
+    expect(runner.rollbackTransaction).not.toHaveBeenCalled();
+
+    expect(runner.release).toHaveBeenCalledTimes(1);
+  };
+
+  const expectRolledBackTransaction = (): void => {
+    expect(runner.rollbackTransaction).toHaveBeenCalledTimes(1);
+
+    expect(runner.commitTransaction).not.toHaveBeenCalled();
+
+    expect(runner.release).toHaveBeenCalledTimes(1);
+  };
+
   it('commits a successful payment and matching pending outbox event atomically', async () => {
     await service.processBookingPayment(payload);
+
+    expect(source.createQueryRunner).toHaveBeenCalledTimes(1);
+
     expect(runner.connect).toHaveBeenCalledTimes(1);
+
     expect(runner.startTransaction).toHaveBeenCalledTimes(1);
+
+    expect(runner.startTransaction).toHaveBeenCalledWith('READ COMMITTED');
+
     expect(into).toHaveBeenCalledWith(ProcessedEventEntity);
-    expect(values).toHaveBeenCalledWith(
-      expect.objectContaining({ eventId: payload.eventId }),
-    );
-    expect(orIgnore).toHaveBeenCalledTimes(1);
-    expect(findOne).toHaveBeenCalledWith(PaymentEntity, {
-      where: { bookingId: payload.bookingId },
+
+    expect(values).toHaveBeenCalledWith({
+      bookingId: payload.bookingId,
+      eventId: payload.eventId,
+      eventType: 'booking.create',
     });
-    expect(create).toHaveBeenCalledWith(
-      PaymentEntity,
-      expect.objectContaining({
+
+    expect(orIgnore).toHaveBeenCalledTimes(1);
+
+    expect(returning).toHaveBeenCalledWith('booking_id');
+
+    expect(execute).toHaveBeenCalledTimes(1);
+
+    expect(findOne).toHaveBeenCalledTimes(1);
+
+    expect(findOne).toHaveBeenCalledWith(PaymentEntity, {
+      where: {
         bookingId: payload.bookingId,
-        amount: '200.25',
-        status: PaymentStatusEnum.SUCCESS,
-        failureReason: null,
-        idempotencyKey: payload.idempotencyKey,
-      }),
-    );
-    const createCalls: unknown = create.mock.calls;
+      },
+    });
 
-    expect(createCalls).toMatchObject([
-      [PaymentEntity, {}],
-      [
-        OutboxEventEntity,
-        {
-          type: 'payment.completed',
-          status: OutboxStatusEnum.PENDING,
-          retryCount: 0,
-          payload: {
-            bookingId: payload.bookingId,
-            amount: '200.25',
-          },
-        },
-      ],
-    ]);
-    expect(save).toHaveBeenCalledTimes(2);
-    expect(runner.commitTransaction).toHaveBeenCalledTimes(1);
-    expect(runner.rollbackTransaction).not.toHaveBeenCalled();
-    expect(runner.release).toHaveBeenCalledTimes(1);
-  });
-
-  it('skips an already-processed event without inserting payment/outbox', async () => {
-    execute.mockResolvedValueOnce({ raw: [] });
-    await service.processBookingPayment(payload);
-    expect(findOne).not.toHaveBeenCalled();
-    expect(save).not.toHaveBeenCalled();
-    expect(runner.commitTransaction).toHaveBeenCalledTimes(1);
-    expect(runner.release).toHaveBeenCalledTimes(1);
-  });
-
-  it('skips existing matching payment for a different event id', async () => {
-    findOne.mockResolvedValueOnce({
+    expect(create).toHaveBeenCalledWith(PaymentEntity, {
       bookingId: payload.bookingId,
       userId: payload.userId,
-      idempotencyKey: payload.idempotencyKey,
       amount: '200.25',
-      currency: 'USD',
+      currency: payload.currency,
+      status: PaymentStatusEnum.SUCCESS,
+      idempotencyKey: payload.idempotencyKey,
+      failureReason: null,
     });
+
+    expect(create).toHaveBeenCalledWith(OutboxEventEntity, {
+      aggregateType: 'PAYMENT',
+      aggregateId: paymentId,
+      type: 'payment.completed',
+
+      payload: {
+        paymentId,
+        bookingId: payload.bookingId,
+        userId: payload.userId,
+        amount: '200.25',
+        currency: payload.currency,
+        status: PaymentStatusEnum.SUCCESS,
+      },
+
+      status: OutboxStatusEnum.PENDING,
+      retryCount: 0,
+    });
+
+    expect(save).toHaveBeenCalledTimes(2);
+
+    expectCommittedTransaction();
+  });
+
+  it('ignores an identical duplicate booking after validating the processed event and payment', async () => {
+    mockDuplicateOperation();
+
     await service.processBookingPayment(payload);
+
+    expect(findOne).toHaveBeenCalledTimes(2);
+
+    expect(findOne).toHaveBeenNthCalledWith(1, ProcessedEventEntity, {
+      where: {
+        bookingId: payload.bookingId,
+        eventType: 'booking.create',
+      },
+    });
+
+    expect(findOne).toHaveBeenNthCalledWith(2, PaymentEntity, {
+      where: {
+        bookingId: payload.bookingId,
+      },
+    });
+
+    expect(create).not.toHaveBeenCalled();
+
     expect(save).not.toHaveBeenCalled();
-    expect(runner.commitTransaction).toHaveBeenCalledTimes(1);
+
+    expectCommittedTransaction();
+  });
+
+  it('rejects a duplicate booking associated with a different business event ID', async () => {
+    mockDuplicateOperation({
+      ...existingProcessedEvent,
+      eventId: '48185ec2-93bb-4904-a7b8-fc55a5d998fa',
+    });
+
+    await expect(service.processBookingPayment(payload)).rejects.toThrow(
+      'Conflicting business event',
+    );
+
+    expect(findOne).toHaveBeenCalledTimes(1);
+
+    expect(create).not.toHaveBeenCalled();
+
+    expect(save).not.toHaveBeenCalled();
+
+    expectRolledBackTransaction();
   });
 
   it.each([
-    ['different user', { userId: 'another-user' }],
-    ['different key', { idempotencyKey: 'different' }],
-    ['different amount', { amount: '999.00' }],
-    ['different currency', { currency: 'EUR' }],
-  ])('rejects a conflicting existing payment: %s', async (_name, change) => {
-    findOne.mockResolvedValueOnce({
-      bookingId: payload.bookingId,
-      userId: payload.userId,
-      idempotencyKey: payload.idempotencyKey,
-      amount: '200.25',
-      currency: 'USD',
-      ...change,
+    {
+      field: 'user ID',
+      changes: {
+        userId: 'another-user',
+      },
+    },
+    {
+      field: 'idempotency key',
+      changes: {
+        idempotencyKey: 'different-key',
+      },
+    },
+    {
+      field: 'payment amount',
+      changes: {
+        amount: '999.00',
+      },
+    },
+    {
+      field: 'currency',
+      changes: {
+        currency: 'EUR',
+      },
+    },
+  ])('rejects a conflicting existing payment: $field', async ({ changes }) => {
+    mockDuplicateOperation(existingProcessedEvent, {
+      ...existingPayment,
+      ...changes,
     });
+
     await expect(service.processBookingPayment(payload)).rejects.toThrow(
       'Conflicting payment request',
     );
+
+    expect(findOne).toHaveBeenCalledTimes(2);
+
+    expect(create).not.toHaveBeenCalled();
+
     expect(save).not.toHaveBeenCalled();
-    expect(runner.rollbackTransaction).toHaveBeenCalledTimes(1);
-    expect(runner.commitTransaction).not.toHaveBeenCalled();
-    expect(runner.release).toHaveBeenCalledTimes(1);
+
+    expectRolledBackTransaction();
   });
 
-  it('records a failed payment and payment.failed outbox when amount is zero (direct method call)', async () => {
-    // The DTO rejects zero, but the service currently accepts it if invoked without validation.
-    await service.processBookingPayment({ ...payload, totalPrice: 0 });
-    expect(create).toHaveBeenCalledWith(
-      PaymentEntity,
-      expect.objectContaining({
+  it('rejects an ignored insert when the processed event record cannot be found', async () => {
+    mockDuplicateOperation(null);
+
+    await expect(service.processBookingPayment(payload)).rejects.toThrow(
+      'Processed event record missing',
+    );
+
+    expect(findOne).toHaveBeenCalledTimes(1);
+
+    expect(create).not.toHaveBeenCalled();
+
+    expect(save).not.toHaveBeenCalled();
+
+    expectRolledBackTransaction();
+  });
+
+  it('rejects a processed event without a corresponding payment', async () => {
+    mockDuplicateOperation(existingProcessedEvent, null);
+
+    await expect(service.processBookingPayment(payload)).rejects.toThrow(
+      'Processed event exists without a payment',
+    );
+
+    expect(findOne).toHaveBeenCalledTimes(2);
+
+    expect(create).not.toHaveBeenCalled();
+
+    expect(save).not.toHaveBeenCalled();
+
+    expectRolledBackTransaction();
+  });
+
+  it('rejects an existing payment without a processed event marker', async () => {
+    findOne.mockResolvedValueOnce(existingPayment);
+
+    await expect(service.processBookingPayment(payload)).rejects.toThrow(
+      'Payment exists without a processed event marker',
+    );
+
+    expect(findOne).toHaveBeenCalledTimes(1);
+
+    expect(create).not.toHaveBeenCalled();
+
+    expect(save).not.toHaveBeenCalled();
+
+    expectRolledBackTransaction();
+  });
+
+  it('rejects an unexpected processed-event insert result', async () => {
+    execute.mockResolvedValueOnce({
+      raw: null,
+    });
+
+    await expect(service.processBookingPayment(payload)).rejects.toThrow(
+      'Unexpected processed-event insert result',
+    );
+
+    expect(findOne).not.toHaveBeenCalled();
+
+    expect(create).not.toHaveBeenCalled();
+
+    expect(save).not.toHaveBeenCalled();
+
+    expectRolledBackTransaction();
+  });
+
+  it('records a failed payment and payment.failed outbox when amount is zero in a direct method call', async () => {
+    await service.processBookingPayment({
+      ...payload,
+      totalPrice: 0,
+    });
+
+    expect(create).toHaveBeenCalledWith(PaymentEntity, {
+      bookingId: payload.bookingId,
+      userId: payload.userId,
+      amount: '0.00',
+      currency: payload.currency,
+      status: PaymentStatusEnum.FAILED,
+      idempotencyKey: payload.idempotencyKey,
+      failureReason: 'PAYMENT_FAILED',
+    });
+
+    expect(create).toHaveBeenCalledWith(OutboxEventEntity, {
+      aggregateType: 'PAYMENT',
+      aggregateId: paymentId,
+      type: 'payment.failed',
+
+      payload: {
+        paymentId,
+        bookingId: payload.bookingId,
+        userId: payload.userId,
         amount: '0.00',
+        currency: payload.currency,
         status: PaymentStatusEnum.FAILED,
-        failureReason: 'PAYMENT_FAILED',
-      }),
-    );
-    expect(create).toHaveBeenCalledWith(
-      OutboxEventEntity,
-      expect.objectContaining({
-        type: 'payment.failed',
-        status: OutboxStatusEnum.PENDING,
-      }),
-    );
+      },
+
+      status: OutboxStatusEnum.PENDING,
+      retryCount: 0,
+    });
+
+    expect(save).toHaveBeenCalledTimes(2);
+
+    expectCommittedTransaction();
   });
 
-  it('rolls back and releases on an insert failure', async () => {
+  it('rolls back and releases the query runner when processed-event insertion fails', async () => {
+    execute.mockRejectedValueOnce(new Error('processed event insert failed'));
+
+    await expect(service.processBookingPayment(payload)).rejects.toThrow(
+      'processed event insert failed',
+    );
+
+    expect(findOne).not.toHaveBeenCalled();
+
+    expect(save).not.toHaveBeenCalled();
+
+    expectRolledBackTransaction();
+  });
+
+  it('rolls back and releases the query runner when payment insertion fails', async () => {
     save.mockRejectedValueOnce(new Error('database insert failed'));
+
     await expect(service.processBookingPayment(payload)).rejects.toThrow(
       'database insert failed',
     );
-    expect(runner.rollbackTransaction).toHaveBeenCalledTimes(1);
-    expect(runner.commitTransaction).not.toHaveBeenCalled();
-    expect(runner.release).toHaveBeenCalledTimes(1);
+
+    expect(save).toHaveBeenCalledTimes(1);
+
+    expectRolledBackTransaction();
   });
 
-  it('rolls back when outbox insert fails (preventing partial commit)', async () => {
+  it('rolls back when outbox insertion fails to prevent a partial commit', async () => {
     save
-      .mockResolvedValueOnce({ id: 'c7b5d074-b5c5-48e0-82ee-4028ed1a4b99' })
+      .mockResolvedValueOnce(existingPayment)
       .mockRejectedValueOnce(new Error('outbox insert failed'));
+
     await expect(service.processBookingPayment(payload)).rejects.toThrow(
       'outbox insert failed',
     );
-    expect(runner.rollbackTransaction).toHaveBeenCalledTimes(1);
-    expect(runner.commitTransaction).not.toHaveBeenCalled();
+
+    expect(save).toHaveBeenCalledTimes(2);
+
+    expectRolledBackTransaction();
   });
 
-  it('does not rollback a transaction already marked inactive after an error', async () => {
-    runner.isTransactionActive = false;
-    execute.mockRejectedValueOnce(new Error('connection failure'));
+  it('attempts rollback when transaction commit fails and the transaction remains active', async () => {
+    runner.commitTransaction.mockRejectedValueOnce(new Error('commit failed'));
+
     await expect(service.processBookingPayment(payload)).rejects.toThrow(
-      'connection failure',
+      'commit failed',
     );
-    expect(runner.rollbackTransaction).not.toHaveBeenCalled();
+
+    expect(runner.commitTransaction).toHaveBeenCalledTimes(1);
+
+    expect(runner.rollbackTransaction).toHaveBeenCalledTimes(1);
+
     expect(runner.release).toHaveBeenCalledTimes(1);
   });
 
-  it('releases query runner even if transaction start fails', async () => {
+  it('does not roll back a transaction already marked inactive after an error', async () => {
+    execute.mockImplementationOnce(() => {
+      runner.isTransactionActive = false;
+
+      return Promise.reject(new Error('connection failure'));
+    });
+
+    await expect(service.processBookingPayment(payload)).rejects.toThrow(
+      'connection failure',
+    );
+
+    expect(runner.rollbackTransaction).not.toHaveBeenCalled();
+
+    expect(runner.commitTransaction).not.toHaveBeenCalled();
+
+    expect(runner.release).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases the query runner when transaction start fails', async () => {
     runner.startTransaction.mockRejectedValueOnce(new Error('begin failed'));
+
     await expect(service.processBookingPayment(payload)).rejects.toThrow(
       'begin failed',
     );
+
+    expect(execute).not.toHaveBeenCalled();
+
+    expect(runner.rollbackTransaction).not.toHaveBeenCalled();
+
+    expect(runner.commitTransaction).not.toHaveBeenCalled();
+
+    expect(runner.release).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases the query runner when database connection acquisition fails', async () => {
+    runner.connect.mockRejectedValueOnce(
+      new Error('database connection failed'),
+    );
+
+    await expect(service.processBookingPayment(payload)).rejects.toThrow(
+      'database connection failed',
+    );
+
+    expect(runner.startTransaction).not.toHaveBeenCalled();
+
+    expect(execute).not.toHaveBeenCalled();
+
+    expect(runner.rollbackTransaction).not.toHaveBeenCalled();
+
+    expect(runner.commitTransaction).not.toHaveBeenCalled();
+
     expect(runner.release).toHaveBeenCalledTimes(1);
   });
 });
