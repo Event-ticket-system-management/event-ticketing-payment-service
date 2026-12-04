@@ -3,8 +3,9 @@ name: Event Payment CI Pipeline
 on:
   pull_request:
     branches: ["develop", "main"]
+
   push:
-    branches: ["develop"]
+    branches: ["develop", "main"]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -17,6 +18,10 @@ jobs:
   build-and-test:
     name: Build, Unit Test & Integration Test
     runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
 
     services:
       postgres:
@@ -38,41 +43,44 @@ jobs:
       TEST_DATABASE_URL: postgresql://postgres:ci_payment_test_password@localhost:5432/payment_test
 
     steps:
-      - name: Checkout source code
-        uses: actions/checkout@v4
+      - name: Checkout Source Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Set up Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
           cache: 'npm'
 
-      - name: Install dependencies
+      - name: Install Dependencies
         run: npm ci
 
-      - name: Build NestJS application
+      - name: Build NestJS Application
         run: npm run build
 
-      - name: Prepare test reports directory
+      - name: Prepare Test Reports Directory
         run: mkdir -p test-reports
 
-      - name: Run Controller Unit Tests
-        run: npm run test:controller -- --json --outputFile=test-reports/controller-tests.json
-
-      - name: Run Service Unit Tests
-        run: npm run test:service -- --json --outputFile=test-reports/service-tests.json
+      - name: Run Unit Tests and Generate Coverage
+        run: |
+          npm run test:cov -- \
+            --runInBand \
+            --json \
+            --outputFile=test-reports/unit-tests.json
 
       - name: Run PostgreSQL Integration Tests
-        run: npm run test:integration -- --json --outputFile=test-reports/integration-tests.json
-
-      - name: Generate Unit Test Coverage
-        run: npm run test:cov -- --runInBand
+        run: |
+          npm run test:integration -- \
+            --json \
+            --outputFile=test-reports/integration-tests.json
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Verify Docker Build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile
@@ -81,9 +89,22 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Authenticate to SonarQube Cloud
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        id: auth
+        uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2
+
+      - name: Run SonarQube Analysis
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        uses: SonarSource/sonarqube-scan-action@e805d875275f728fac1885b413934be6d7c63f65 # v8.4.1
+        with:
+          args: >
+            -Dsonar.organization=${{ steps.auth.outputs.organization }}
+            -Dsonar.projectKey=${{ steps.auth.outputs.project-key }}
+
       - name: Upload Test Result Artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: payment-service-test-reports
           path: test-reports/
@@ -92,7 +113,7 @@ jobs:
 
       - name: Upload Coverage Artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: payment-service-coverage
           path: coverage/
