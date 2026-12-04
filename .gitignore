@@ -45,3 +45,6 @@ Thumbs.db
 
 # NestJS / TypeScript
 *.tsbuildinfo
+
+# Generated test reports
+/test-reports/
