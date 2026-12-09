@@ -54,6 +54,41 @@ jobs:
           node-version: '24'
           cache: 'npm'
 
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.77.0
+          cache: true
+
+      - name: Generate Trivy Cache Key
+        id: trivy-cache
+        run: echo "date=$(date -u +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Trivy Databases
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/trivy
+          key: ${{ runner.os }}-trivy-v0.77.0-${{ steps.trivy-cache.outputs.date }}
+          restore-keys: |
+            ${{ runner.os }}-trivy-v0.77.0-
+
+      - name: Prepare Security Reports Directory
+        run: mkdir -p "$RUNNER_TEMP/trivy-reports"
+
+      - name: Trivy Filesystem Vulnerability Scan
+        run: |
+          trivy fs \
+            --scanners vuln \
+            --skip-dirs .git \
+            --skip-dirs target \
+            --skip-dirs node_modules \
+            --skip-dirs dist \
+            --skip-dirs coverage \
+            --format json \
+            --exit-code 0 \
+            --output "$RUNNER_TEMP/trivy-reports/filesystem.json" \
+            .
+
       - name: Install Dependencies
         run: npm ci
 
@@ -85,9 +120,21 @@ jobs:
           context: .
           file: ./Dockerfile
           push: false
+          load: true
+          pull: true
           tags: event-ticketing-payment-service:ci-test
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Trivy Docker Image Vulnerability Scan
+        run: |
+          trivy image \
+            --image-src docker \
+            --scanners vuln \
+            --format json \
+            --exit-code 0 \
+            --output "$RUNNER_TEMP/trivy-reports/image.json" \
+            "${{ github.event.repository.name }}:ci-test"
 
       - name: Authenticate to SonarQube Cloud
         if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
@@ -117,5 +164,14 @@ jobs:
         with:
           name: payment-service-coverage
           path: coverage/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Upload Trivy Security Reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-security-reports
+          path: ${{ runner.temp }}/trivy-reports/
           retention-days: 7
           if-no-files-found: warn
